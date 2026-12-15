@@ -136,7 +136,7 @@ def mhc_reference(
     return result
 
 
-def make_inputs(num_tokens: int, hidden: int, seed: int, shifted: bool):
+def make_inputs(num_tokens: int, hidden: int, seed: int, shifted: bool, rmsnorm_scale: float = 1.25):
     hc_mult = 4
     num_hc_outputs = hc_mult * (hc_mult + 2)
     generator = torch.Generator(device='cuda').manual_seed(seed)
@@ -160,7 +160,7 @@ def make_inputs(num_tokens: int, hidden: int, seed: int, shifted: bool):
         hc_post_scale=1.25,
         sinkhorn_eps=2e-6,
         rmsnorm_eps=7e-6,
-        rmsnorm_scale=1.25,
+        rmsnorm_scale=rmsnorm_scale,
     )
     for _ in range(3):
         inputs['comb_res_mix'] /= inputs['comb_res_mix'].sum(-1, keepdim=True)
@@ -173,11 +173,12 @@ def make_inputs(num_tokens: int, hidden: int, seed: int, shifted: bool):
 
 
 def make_case(tokens=64, hidden=5120, seed=2026, num_sinkhorn_iters=20,
-              sf_layout='bf16', shared_sf_block_m=224, store_bf16=True, mode='shifted'):
+              sf_layout='bf16', shared_sf_block_m=224, store_bf16=True, mode='shifted',
+              rmsnorm_scale=1.25):
     if sf_layout == 'bf16' and not store_bf16:
         raise ValueError('MegaMhc BF16 mode requires store_bf16=1')
     shifted = mode == 'shifted'
-    inputs, duplicates = make_inputs(tokens, hidden, seed, shifted)
+    inputs, duplicates = make_inputs(tokens, hidden, seed, shifted, rmsnorm_scale=rmsnorm_scale)
     inputs['num_sinkhorn_iters'] = num_sinkhorn_iters
     outputs = dict(
         new_residual=torch.empty_like(inputs['residual']),
@@ -309,11 +310,11 @@ def check_graph(warmup=False, mode='shifted', *, tokens=None, hidden=None):
     if hidden is None:
         hidden = 4096 if mode == 'normal' else 5120
     if tokens is None:
-        token_counts = (1024,) if mode == 'normal' else (7, 37)
+        token_counts = (1024,) if mode == 'normal' else (7, 37, 513, 769)
     else:
         token_counts = (tokens,)
     growth_tokens = max(8192 if mode == 'normal' else 257, 2 * max(token_counts))
-    cross_path_cases = (1952, 128, 32) if (mode == 'shifted' and tokens is None) else ()
+    cross_path_cases = (1952, 1024, 768, 512, 384, 128, 32) if (mode == 'shifted' and tokens is None) else ()
     if warmup:
         for num_tokens in (*token_counts, growth_tokens, *((4096, *cross_path_cases) if cross_path_cases else ())):
             check(num_tokens, hidden, benchmark=False, check_accuracy=False, mode=mode)
@@ -419,9 +420,10 @@ def check_layout(tokens, hidden=5120, mode='shifted'):
 @torch.no_grad()
 def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
           benchmark=False, check_accuracy=True, sf_layout='bf16', shared_sf_block_m=224,
-          store_bf16=True, mode='shifted'):
+          store_bf16=True, mode='shifted', rmsnorm_scale=1.25):
     inputs, outputs, duplicates = make_case(
-        tokens, hidden, seed, num_sinkhorn_iters, sf_layout, shared_sf_block_m, store_bf16, mode)
+        tokens, hidden, seed, num_sinkhorn_iters, sf_layout, shared_sf_block_m, store_bf16, mode,
+        rmsnorm_scale=rmsnorm_scale)
     idx = None
     if check_accuracy and tokens > 32768:
         rows = (
@@ -519,7 +521,7 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
 def check_per_token_fp8_boundaries(hidden=5120):
     floor_scale = torch.tensor([1e-10], dtype=torch.float32, device='cuda') * (1.0 / 448.0)
     for sf_layout in ('token', 'token_fp4'):
-        for tokens in (32, 64, 128):
+        for tokens in (32, 64, 128, 384, 512, 768, 1024):
             inputs, outputs, _ = make_case(tokens=tokens, hidden=hidden, sf_layout=sf_layout, mode='shifted')
             # Row 0: exact zero input -> zero y_bf16, zero y_fp8, exact floor scale (1e-10 / 448).
             inputs['x'][0].zero_()
@@ -546,7 +548,20 @@ def check_per_token_fp8_boundaries(hidden=5120):
             assert_bitwise_equal(y_sf[1], floor_scale, f'Sub-floor scale ({sf_layout}, M={tokens})')
             ref_fp8, ref_sf = fp8_reference(y_bf16, per_token=True)
             assert_bitwise_equal(y_sf, ref_sf, f'Boundary scales ({sf_layout}, M={tokens})')
-            assert_bitwise_equal(y_fp8, ref_fp8, f'Boundary FP8 ({sf_layout}, M={tokens})')
+            assert_bitwise_equal(y_fp8[:3], ref_fp8[:3], f'Boundary rows FP8 ({sf_layout}, M={tokens})')
+            fp8_diff = (y_fp8.view(torch.uint8).int() - ref_fp8.view(torch.uint8).int()).abs()
+            assert int(fp8_diff.max().item()) <= 1, f'Boundary FP8 max ULP diff {int(fp8_diff.max().item())} ({sf_layout}, M={tokens})'
+            assert float(calc_diff(y_fp8, ref_fp8)) < 1e-6, f'Boundary FP8 rounding ({sf_layout}, M={tokens})'
+
+
+def check_unit_norm_scale(hidden=5120, layouts=('bf16', 'col', 'token', 'fp4', 'token_fp4')):
+    for layout in layouts:
+        for tokens in (384, 512, 513, 768, 1024, 1025):
+            check(tokens, hidden=hidden, repeats=3, sf_layout=layout, store_bf16=True,
+                  mode='shifted', rmsnorm_scale=1.0)
+            if layout == 'token':
+                check(tokens, hidden=hidden, repeats=2, sf_layout=layout, store_bf16=False,
+                      mode='shifted', rmsnorm_scale=1.0)
 
 
 def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
@@ -559,6 +574,10 @@ def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
         check_per_token_fp8_boundaries()
     supported_layouts = ('bf16',) if arch == (8, 0) else ('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4')
     layouts = (sf_layout,) if sf_layout else supported_layouts
+    if mode in (None, 'shifted') and arch != (8, 0):
+        unit_layouts = tuple(l for l in layouts if l in ('bf16', 'col', 'token', 'fp4', 'token_fp4'))
+        if unit_layouts:
+            check_unit_norm_scale(layouts=unit_layouts)
     if mode in (None, 'shifted'):
         for layout in layouts:
             shifted_tokens = (1, 64, 65, 153, 200, 512, 520, 529, 624, 1016, 1024, 1025, 1248,

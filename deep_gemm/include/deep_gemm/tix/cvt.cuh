@@ -41,4 +41,21 @@ uint32_t cvt_rte_fp4x8_f32(const float* values) {
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
+// Hardware E4M3FN pair/quad conversions with round-to-nearest-even and finite
+// saturation on PPU1.5+. Low input occupies the low byte.
+__forceinline__ __device__
+uint16_t cvt_rte_fp8x2_f32(float hi, float lo) {
+    uint16_t packed;
+    asm("ppu.cvt.rtte.satfinite.e4m3x2.f32 %0, %1, %2;\n"
+        : "=h"(packed) : "f"(hi), "f"(lo));
+    return packed;
+}
+
+__forceinline__ __device__
+uint32_t cvt_rte_fp8x4_f32(float v0, float v1, float v2, float v3) {
+    const uint32_t lo = cvt_rte_fp8x2_f32(v1, v0);
+    const uint32_t hi = cvt_rte_fp8x2_f32(v3, v2);
+    return lo | (hi << 16);
+}
+
 } // namespace deep_gemm::tix

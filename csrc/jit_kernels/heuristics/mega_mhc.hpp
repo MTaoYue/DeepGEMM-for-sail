@@ -46,9 +46,10 @@ static int select_num_splits(int tokens, int iterations, bool shifted, int min_r
         const int groups = ceil_div(tokens, kRingTileM);
         const int max_local = std::min(80, ring_slots / groups);
         if (max_local >= 8) {
+            if (max_local < 16) return max_local;
             const int k_per_cta = ceil_div(80, max_local);
             int splits = ceil_div(80, k_per_cta);
-            if (max_local >= 16) splits = std::max(16, splits);
+            splits = std::max(16, splits);
             if (splits % 2 != 0 && splits + 1 <= max_local) ++splits;
             return std::min(splits, max_local);
         }

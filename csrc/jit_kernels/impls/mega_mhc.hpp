@@ -287,7 +287,7 @@ static bool use_phase_barrier(const MegaMhcConfig& c) {
     if (c.decode_k_warps > 0) return true;
     return c.single && c.shifted && c.local && c.stream_chunk == 0 &&
            (c.tile_m == 32 || (c.tile_m == 64 && c.compact_k)) &&
-           c.task_splits == 1 && c.splits >= 24 && !c.fn_bf16;
+           c.task_splits == 1 && !c.fn_bf16;
 }
 
 // A captured graph retains the allocation used during capture. Calls and graph

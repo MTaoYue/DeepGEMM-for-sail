@@ -194,6 +194,22 @@ __device__ __forceinline__ void store_mxfp4_vec(Args a, uint4 output, int token,
     }
 }
 
+__device__ __forceinline__ uint16_t cvt_fp8x2_e4m3(float lo, float hi) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    return tix::cvt_rte_fp8x2_f32(hi, lo);
+#else
+    return __hg_fp8x2_e4m3(make_float2(lo, hi)).__x;
+#endif
+}
+
+__device__ __forceinline__ uint32_t cvt_fp8x4_e4m3(float v0, float v1, float v2, float v3) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    return tix::cvt_rte_fp8x4_f32(v0, v1, v2, v3);
+#else
+    return __hg_fp8x4_e4m3(make_float4(v0, v1, v2, v3)).__x;
+#endif
+}
+
 template<int H, bool StoreBF16, bool StoreFP8, int SFBlockM, int Parts=1, bool PerTokenFP8=false, bool StreamingOut=false, bool StoreFP4=false>
 __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int token, int hidden,
                                               __ppu_bfloat16* bf16_dst, bool valid) {
@@ -254,7 +270,7 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
                     const auto* pairs=reinterpret_cast<const __ppu_bfloat162*>(values+part);
                     const float2 lo=__bfloat1622float2(__hmul2(pairs[i*2],inverse[part]));
                     const float2 hi=__bfloat1622float2(__hmul2(pairs[i*2+1],inverse[part]));
-                    converted[part][i]=__hg_fp8x4_e4m3(make_float4(lo.x,lo.y,hi.x,hi.y)).__x;
+                    converted[part][i]=cvt_fp8x4_e4m3(lo.x,lo.y,hi.x,hi.y);
                 }
             }
         } else {
@@ -264,7 +280,7 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
                 for(int part=0;part<Parts;++part) {
                     const auto* pairs=reinterpret_cast<const __ppu_bfloat162*>(values+part);
                     const float2 scaled=__bfloat1622float2(__hmul2(pairs[i],inverse[part]));
-                    converted[part][i]=__hg_fp8x2_e4m3(scaled).__x;
+                    converted[part][i]=cvt_fp8x2_e4m3(scaled.x,scaled.y);
                 }
             }
         }
@@ -332,8 +348,8 @@ __device__ __forceinline__ void store_token_fp8(Args a, Load load,
                 for(int i=0;i<2;++i) {
                     const float2 lo=__bfloat1622float2(pairs[i*2]);
                     const float2 hi=__bfloat1622float2(pairs[i*2+1]);
-                    reinterpret_cast<uint32_t*>(&packed)[i]=__hg_fp8x4_e4m3(
-                        make_float4(lo.x*inverse,lo.y*inverse,hi.x*inverse,hi.y*inverse)).__x;
+                    reinterpret_cast<uint32_t*>(&packed)[i]=cvt_fp8x4_e4m3(
+                        lo.x*inverse,lo.y*inverse,hi.x*inverse,hi.y*inverse);
                 }
                 if constexpr(StreamingOut) {
                     tix::st_global_wt_v2(dst+(group*4+part)*Lanes*8, packed);
@@ -990,19 +1006,25 @@ __device__ __forceinline__ void manual_lifetime_drain_n24(
 }
 
 // One token per warp (32 lanes/token) epilogue for shifted local completion (16 <= S < 24).
-// Stages full 5120-BF16 rows into SMEM, overlapping y_row loads with partial reduction.
+// Pipelines 4-stage y_row async loads with Sinkhorn/RMSNorm and overlaps BF16 weight prefetch
+// with the group phase barrier.
 template<int H, int S, int Iters, int TileM=32, bool TailRows=false,
-         bool StoreBF16=true, bool StoreFP8=false, int SFBlockM=0, bool PerTokenFP8=true, int TaskSplits=1, bool StoreFP4=false>
-__device__ __forceinline__ void single_ring_finish_shifted_token(Args a, void* scratch, uint32_t producer_task) {
+         bool StoreBF16=true, bool StoreFP8=false, int SFBlockM=0, bool PerTokenFP8=true, int TaskSplits=1,
+         bool UsePhaseBarrier=false, bool StoreFP4=false>
+__device__ __forceinline__ void single_ring_finish_shifted_token(Args a, void* scratch, uint32_t producer_task, uint64_t phase_target=0) {
     static_assert(H == 5120 && Iters == 20, "Shifted TokenFinish expects H=5120, Iters=20");
     static_assert(S >= 16 && S <= 40 && S % TaskSplits == 0, "Unsupported split count");
     constexpr int Threads = TileM * 2;
     constexpr int Warps = Threads / 32;
     constexpr int Rows = Warps;
     constexpr int TasksPerGroup = TileM / Rows;
+    constexpr int RingSlots = 4;
+    constexpr bool RegTokenValues = PerTokenFP8 && !StoreFP4;
+    constexpr bool FullBuf = PerTokenFP8 && StoreFP4;
+    constexpr int BufSlots = FullBuf ? Iters : RingSlots;
     struct __align__(1024) TokenStorage {
         __ppu_bfloat16 weight[H];
-        uint4 buf[Iters][Threads];
+        uint4 buf[BufSlots][Threads];
     };
     static_assert(sizeof(TokenStorage) <= (TileM == 64 ? 53248 : TileM == 16 ? 24576 : 32768), "TokenStorage exceeds SMEM budget");
     TokenStorage& storage = *reinterpret_cast<TokenStorage*>(scratch);
@@ -1022,7 +1044,7 @@ __device__ __forceinline__ void single_ring_finish_shifted_token(Args a, void* s
         primitives::cp_async_16(storage.weight + pos, a.weight + pos, true);
     cute::cp_async_fence();
 
-    auto process_task = [&](int task, bool need_weight_sync) {
+    auto process_task = [&](int task) {
         const int t = task * Rows + warp;
         const int mb = t / 64, row = t % 64;
         const volatile float* p = a.partials + (int64_t)mb * S * M * P + row * P;
@@ -1032,15 +1054,17 @@ __device__ __forceinline__ void single_ring_finish_shifted_token(Args a, void* s
         if constexpr (TailRows) if (t >= tokens)
             y_row = padding + (t - tokens) * 5 * H + 4 * H;
 
-        // Overlap all S partial loads with upfront y_row cp_async_16 staging.
+        // Prefetch the first 4 y_row chunks to overlap with partial reduction and Sinkhorn init.
+        #pragma unroll
+        for (int pack = 0; pack < RingSlots; ++pack) {
+            primitives::cp_async_16(&storage.buf[pack][tid], y_row + pack * 256 + h_lane, true);
+            cute::cp_async_fence();
+        }
+
         float vals[S];
         #pragma unroll
         for (int split = 0; split < S; ++split)
             if (lane < 26) vals[split] = p[split * M * P + lane];
-        #pragma unroll
-        for (int pack = 0; pack < Iters; ++pack)
-            primitives::cp_async_16(&storage.buf[pack][tid], y_row + pack * 256 + h_lane, true);
-        cute::cp_async_fence();
         float v = 0.f;
         #pragma unroll
         for (int split = 0; split < S; ++split)
@@ -1071,67 +1095,96 @@ __device__ __forceinline__ void single_ring_finish_shifted_token(Args a, void* s
         asm volatile("" : "+f"(inverse));
         uint32_t token_amax = 0;
 
-        // Single wait retires both weight (first task) and full y_row.
-        cute::cp_async_wait<0>();
-        if (need_weight_sync) __syncthreads();
-        else __syncwarp();
-
         const float norm_scale = a.norm_scale;
         uint32_t sf_reg0 = 0, sf_reg1 = 0;
         const int lane_pair = lane >> 1;
         const int sf_src_lane = (lane & 1) << 4;
-        #pragma unroll 4
-        for (int iter = 0; iter < Iters; ++iter) {
-            if (iter) {
-                sum = c + __shfl_xor_sync(0xffffffff, c, 1);
-                sum += __shfl_xor_sync(0xffffffff, sum, 2);
+        uint4 token_values[RegTokenValues ? Iters : 1];
+
+        auto run_epilogue = [&](auto unit_scale_tag) {
+            constexpr bool UnitScale = decltype(unit_scale_tag)::value;
+            auto consume = [&](int iter) {
+                if (iter) {
+                    sum = c + __shfl_xor_sync(0xffffffff, c, 1);
+                    sum += __shfl_xor_sync(0xffffffff, sum, 2);
+                    c = c * __ppu_rcpf(sum + a.sink_eps);
+                }
+                const int h = iter * 256 + h_lane;
+                const int slot = FullBuf ? iter : (iter & 3);
+                const uint4 input = storage.buf[slot][tid];
+                const uint4 w_packed = *reinterpret_cast<const uint4*>(storage.weight + h);
+                uint4 output;
+                const auto* uv = reinterpret_cast<const __ppu_bfloat162*>(&input);
+                const auto* wv = reinterpret_cast<const __ppu_bfloat162*>(&w_packed);
+                #pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    const float2 u = __bfloat1622float2(uv[z]);
+                    const float2 w = __bfloat1622float2(wv[z]);
+                    const float w0 = UnitScale ? w.x : __fmul_rn(w.x, norm_scale);
+                    const float w1 = UnitScale ? w.y : __fmul_rn(w.y, norm_scale);
+                    reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
+                        __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), w0),
+                                              __fmul_rn(__fmul_rn(u.y, inverse), w1));
+                }
+                sum = c + __shfl_xor_sync(0xffffffff, c, 4);
+                sum += __shfl_xor_sync(0xffffffff, sum, 8);
                 c = c * __ppu_rcpf(sum + a.sink_eps);
-            }
-            const int h = iter * 256 + h_lane;
-            const uint4 input = storage.buf[iter][tid];
-            const uint4 w_packed = *reinterpret_cast<const uint4*>(storage.weight + h);
-            uint4 output;
-            const auto* uv = reinterpret_cast<const __ppu_bfloat162*>(&input);
-            const auto* wv = reinterpret_cast<const __ppu_bfloat162*>(&w_packed);
-            #pragma unroll
-            for (int z = 0; z < 2; ++z) {
-                const float2 u = __bfloat1622float2(uv[z]);
-                const float2 w = __bfloat1622float2(wv[z]);
-                reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
-                    __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
-                                          __fmul_rn(__fmul_rn(u.y, inverse), __fmul_rn(w.y, norm_scale)));
-            }
-            sum = c + __shfl_xor_sync(0xffffffff, c, 4);
-            sum += __shfl_xor_sync(0xffffffff, sum, 8);
-            c = c * __ppu_rcpf(sum + a.sink_eps);
-            #pragma unroll
-            for (int z = 2; z < 4; ++z) {
-                const float2 u = __bfloat1622float2(uv[z]);
-                const float2 w = __bfloat1622float2(wv[z]);
-                reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
-                    __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
-                                          __fmul_rn(__fmul_rn(u.y, inverse), __fmul_rn(w.y, norm_scale)));
-            }
-            if constexpr (StoreFP4 && (PerTokenFP8 || !StoreFP8)) {
-                const uint32_t local_amax = bf16x8_amax_u16(output);
-                if constexpr (PerTokenFP8) token_amax = max(token_amax, local_amax);
-                uint32_t fp4_word, sf_word;
-                quantize_mxfp4_word(output, local_amax, fp4_word, sf_word);
-                if constexpr (StoreBF16) {
-                    if (valid) *reinterpret_cast<uint4*>(y_row + h) = output;
+                #pragma unroll
+                for (int z = 2; z < 4; ++z) {
+                    const float2 u = __bfloat1622float2(uv[z]);
+                    const float2 w = __bfloat1622float2(wv[z]);
+                    const float w0 = UnitScale ? w.x : __fmul_rn(w.x, norm_scale);
+                    const float w1 = UnitScale ? w.y : __fmul_rn(w.y, norm_scale);
+                    reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
+                        __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), w0),
+                                              __fmul_rn(__fmul_rn(u.y, inverse), w1));
                 }
-                if (valid) {
-                    *reinterpret_cast<uint32_t*>(a.y_fp4 + int64_t(t) * (H / 2) + (h >> 1)) = fp4_word;
+                if constexpr (StoreFP4 && (PerTokenFP8 || !StoreFP8)) {
+                    const uint32_t local_amax = bf16x8_amax_u16(output);
+                    if constexpr (PerTokenFP8) token_amax = max(token_amax, local_amax);
+                    uint32_t fp4_word, sf_word;
+                    quantize_mxfp4_word(output, local_amax, fp4_word, sf_word);
+                    if constexpr (StoreBF16) {
+                        if (valid) *reinterpret_cast<uint4*>(y_row + h) = output;
+                    }
+                    if (valid) {
+                        *reinterpret_cast<uint32_t*>(a.y_fp4 + int64_t(t) * (H / 2) + (h >> 1)) = fp4_word;
+                    }
+                    const uint32_t sf_src = __shfl_sync(0xffffffff, sf_word, sf_src_lane);
+                    if (iter < 16) sf_reg0 = (lane_pair == iter) ? sf_src : sf_reg0;
+                    else sf_reg1 = (lane_pair == (iter - 16)) ? sf_src : sf_reg1;
+                } else {
+                    token_amax = max(token_amax, store_norm<H, StoreBF16, StoreFP8, SFBlockM, 1, PerTokenFP8, false, StoreFP4>(
+                        a, &output, t, h, y_row + h, valid));
                 }
-                const uint32_t sf_src = __shfl_sync(0xffffffff, sf_word, sf_src_lane);
-                if (iter < 16) sf_reg0 = (lane_pair == iter) ? sf_src : sf_reg0;
-                else sf_reg1 = (lane_pair == (iter - 16)) ? sf_src : sf_reg1;
+                if constexpr (RegTokenValues) token_values[iter] = output;
+                else if constexpr (FullBuf) storage.buf[iter][tid] = output;
+            };
+            if constexpr (RegTokenValues) {
+                #pragma unroll
+                for (int iter = 0; iter < Iters - RingSlots; ++iter) {
+                    cute::cp_async_wait<3>();
+                    consume(iter);
+                    primitives::cp_async_16(&storage.buf[iter & 3][tid], y_row + (iter + RingSlots) * 256 + h_lane, true);
+                    cute::cp_async_fence();
+                }
             } else {
-                token_amax = max(token_amax, store_norm<H, StoreBF16, StoreFP8, SFBlockM, 1, PerTokenFP8, false, StoreFP4>(
-                    a, &output, t, h, y_row + h, valid));
+                #pragma unroll 4
+                for (int iter = 0; iter < Iters - RingSlots; ++iter) {
+                    cute::cp_async_wait<3>();
+                    consume(iter);
+                    const int next_slot = FullBuf ? (iter + RingSlots) : (iter & 3);
+                    primitives::cp_async_16(&storage.buf[next_slot][tid], y_row + (iter + RingSlots) * 256 + h_lane, true);
+                    cute::cp_async_fence();
+                }
             }
-            if constexpr (PerTokenFP8) storage.buf[iter][tid] = output;
-        }
+            cute::cp_async_wait<3>(); consume(Iters - 4);
+            cute::cp_async_wait<2>(); consume(Iters - 3);
+            cute::cp_async_wait<1>(); consume(Iters - 2);
+            cute::cp_async_wait<0>(); consume(Iters - 1);
+        };
+        if (norm_scale == 1.f) run_epilogue(std::true_type{});
+        else run_epilogue(std::false_type{});
 
         if constexpr (StoreFP4 && (PerTokenFP8 || !StoreFP8)) {
             if (valid) {
@@ -1143,17 +1196,19 @@ __device__ __forceinline__ void single_ring_finish_shifted_token(Args a, void* s
         if (lane < 16 && valid) a.new_comb[t * 16 + lane] = c;
         if constexpr (PerTokenFP8) {
             store_token_fp8<H, 32, false>(a, [&](int index) {
-                return storage.buf[index][tid];
+                if constexpr (RegTokenValues) return token_values[index];
+                else return storage.buf[index][tid];
             }, token_amax, t, valid);
         }
     };
 
-    cutlass::Barrier::wait_eq(a.counters, tid, local_group, S);
+    if constexpr (UsePhaseBarrier) phase_barrier_wait_u64(a.counters, tid, local_group, phase_target);
+    else cutlass::Barrier::wait_eq(a.counters, tid, local_group, S);
+    cute::cp_async_wait<0>();
+    __syncthreads();
     const int stride = S / TaskSplits;
-    bool first = true;
     for (int task = local_first_task; task < local_end_task; task += stride) {
-        process_task(task, first);
-        first = false;
+        process_task(task);
         if constexpr (S / TaskSplits < TasksPerGroup) __syncthreads();
     }
 }
@@ -1324,8 +1379,8 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                     for (int i = 0; i < 2; ++i) {
                         const float2 lo = __bfloat1622float2(pairs[i * 2]);
                         const float2 hi = __bfloat1622float2(pairs[i * 2 + 1]);
-                        reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
-                            make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
+                        reinterpret_cast<uint32_t*>(&packed)[i] = cvt_fp8x4_e4m3(
+                            lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv);
                     }
                     tix::st_global_wt_v2(dst + pack * (Threads * 8), packed);
                 }
@@ -1622,12 +1677,13 @@ __device__ __forceinline__ void single_ring_finish(Args a, void* scratch, uint32
             a, scratch, producer_task, phase_target);
         return;
     } else if constexpr (Shifted && LocalCompletion && S / TaskSplits >= 16) {
-        single_ring_finish_shifted_token<H, S, Iters, TileM, TailRows, StoreBF16, StoreFP8, SFBlockM, PerTokenFP8, TaskSplits, StoreFP4>(
-            a, scratch, producer_task);
+        single_ring_finish_shifted_token<H, S, Iters, TileM, TailRows, StoreBF16, StoreFP8, SFBlockM, PerTokenFP8, TaskSplits, UsePhaseBarrier, StoreFP4>(
+            a, scratch, producer_task, phase_target);
         return;
     }
     static_assert(S>=4 && S<=160 && S%TaskSplits==0,"Unsupported split count");
     constexpr int Threads=TileM*2;
+    constexpr bool AsyncBf16Weight=Shifted && LocalCompletion && H==5120;
     constexpr int Rows=!Shifted && LocalCompletion && 2*S/TaskSplits>16 ? Threads/32 : TileM/8;
     constexpr bool OneTaskPerPair=S/TaskSplits==TileM/Rows;
     const int tokens=a.tokens;
@@ -1655,7 +1711,12 @@ __device__ __forceinline__ void single_ring_finish(Args a, void* scratch, uint32
     FinishStorage& storage=*reinterpret_cast<FinishStorage*>(scratch);
     const int tid=threadIdx.x,lane=tid%32,warp=tid/32;
     auto* padding=reinterpret_cast<__ppu_bfloat16*>(a.partials+int64_t((tokens+63)/64)*S*64*P);
-    if constexpr(Shifted) {
+    if constexpr(AsyncBf16Weight) {
+        auto* raw_weight=reinterpret_cast<__ppu_bfloat16*>(storage.weight);
+        for(int pos=tid*8;pos<H;pos+=Threads*8)
+            primitives::cp_async_16(raw_weight+pos,a.weight+pos,true);
+        cute::cp_async_fence();
+    } else if constexpr(Shifted) {
         auto* raw_weight=reinterpret_cast<__ppu_bfloat16*>(storage.weight);
         for(int pos=tid*8;pos<H;pos+=Threads*8)
             primitives::cp_async_16(raw_weight+pos,a.weight+pos,true);
@@ -1682,7 +1743,12 @@ __device__ __forceinline__ void single_ring_finish(Args a, void* scratch, uint32
     }
     if constexpr(LocalCompletion) {
         const int group=producer_task/S;
-        cutlass::Barrier::wait_eq(a.counters,tid,group,S);
+        if constexpr(UsePhaseBarrier) phase_barrier_wait_u64(a.counters,tid,group,phase_target);
+        else cutlass::Barrier::wait_eq(a.counters,tid,group,S);
+        if constexpr(AsyncBf16Weight) {
+            cute::cp_async_wait<0>();
+            __syncthreads();
+        }
     } else if constexpr(!PerGroupBarrier) {
         cutlass::Barrier::wait_eq(a.counters,tid,0,((tokens+TileM-1)/TileM)*S);
     }
@@ -1851,105 +1917,131 @@ __device__ __forceinline__ void single_ring_finish(Args a, void* scratch, uint32
                     output_args.shared_sf+=index;
                 }
             }
-            auto consume=[&](int iter) {
-                if(iter) {
-                    sum=c+__shfl_xor_sync(0xffffffff,c,1);
-                    sum+=__shfl_xor_sync(0xffffffff,sum,2);
-                    c=c*__ppu_rcpf(sum+a.sink_eps);
-                }
-                const int h=iter*256+h_lane;
-                auto normalize=[&](int part) {
-                    uint4 input=storage.input[iter&3][part][tid],output;
-                    const auto* uv=reinterpret_cast<const __ppu_bfloat16*>(&input);
-                    float scaled[8];
-                    *reinterpret_cast<float4*>(scaled)=*reinterpret_cast<const float4*>(storage.weight+((h+part*128)^(((h+part*128)>>3)&4)));
-                    *reinterpret_cast<float4*>(scaled+4)=*reinterpret_cast<const float4*>(storage.weight+((h+part*128+4)^(((h+part*128+4)>>3)&4)));
-                    #pragma unroll
-                    for(int z=0;z<8;z+=2) {
-                        const float u0=__bfloat162float(uv[z]),u1=__bfloat162float(uv[z+1]);
-                        reinterpret_cast<__ppu_bfloat162*>(&output)[z/2]=
-                            __floats2bfloat162_rn((u0*inverse)*scaled[z],(u1*inverse)*scaled[z+1]);
+            auto run_half=[&](auto unit_scale_tag) {
+                constexpr bool UnitScale=decltype(unit_scale_tag)::value;
+                auto consume=[&](int iter) {
+                    if(iter) {
+                        sum=c+__shfl_xor_sync(0xffffffff,c,1);
+                        sum+=__shfl_xor_sync(0xffffffff,sum,2);
+                        c=c*__ppu_rcpf(sum+a.sink_eps);
                     }
-                    return output;
-                };
-                if constexpr(StoreFP8) {
-                    uint4 normalized[2];
-                    #pragma unroll
-                    for(int part=0;part<2;++part) normalized[part]=normalize(part);
-                    const bool row_valid=!TailRows || t<tokens;
-                    token_amax=max(token_amax,store_norm<H,StoreBF16,true,SFBlockM,2,PerTokenFP8,!LocalCompletion,false>(
-                        output_args,normalized,0,h_lane,y_row+h,row_valid));
-                    if constexpr(StoreFP4) {
+                    const int h=iter*256+h_lane;
+                    auto normalize=[&](int part) {
+                        uint4 input=storage.input[iter&3][part][tid],output;
+                        if constexpr(AsyncBf16Weight) {
+                            const uint4 w_packed=*reinterpret_cast<const uint4*>(
+                                reinterpret_cast<const __ppu_bfloat16*>(storage.weight)+h+part*128);
+                            const auto* uv2=reinterpret_cast<const __ppu_bfloat162*>(&input);
+                            const auto* wv2=reinterpret_cast<const __ppu_bfloat162*>(&w_packed);
+                            #pragma unroll
+                            for(int z=0;z<4;++z) {
+                                const float2 u=__bfloat1622float2(uv2[z]);
+                                const float2 w=__bfloat1622float2(wv2[z]);
+                                const float w0=UnitScale ? w.x : __fmul_rn(w.x,a.norm_scale);
+                                const float w1=UnitScale ? w.y : __fmul_rn(w.y,a.norm_scale);
+                                reinterpret_cast<__ppu_bfloat162*>(&output)[z]=
+                                    __floats2bfloat162_rn((u.x*inverse)*w0,(u.y*inverse)*w1);
+                            }
+                        } else {
+                            const auto* uv=reinterpret_cast<const __ppu_bfloat16*>(&input);
+                            float scaled[8];
+                            *reinterpret_cast<float4*>(scaled)=*reinterpret_cast<const float4*>(storage.weight+((h+part*128)^(((h+part*128)>>3)&4)));
+                            *reinterpret_cast<float4*>(scaled+4)=*reinterpret_cast<const float4*>(storage.weight+((h+part*128+4)^(((h+part*128+4)>>3)&4)));
+                            #pragma unroll
+                            for(int z=0;z<8;z+=2) {
+                                const float u0=__bfloat162float(uv[z]),u1=__bfloat162float(uv[z+1]);
+                                reinterpret_cast<__ppu_bfloat162*>(&output)[z/2]=
+                                    __floats2bfloat162_rn((u0*inverse)*scaled[z],(u1*inverse)*scaled[z+1]);
+                            }
+                        }
+                        return output;
+                    };
+                    if constexpr(StoreFP8) {
+                        uint4 normalized[2];
                         #pragma unroll
-                        for(int part=0;part<2;++part)
-                            store_mxfp4_vec<H>(a, normalized[part], t, h + part * 128, row_valid, bf16x8_amax_u16(normalized[part]));
-                    }
-                    if constexpr(PerTokenFP8) {
+                        for(int part=0;part<2;++part) normalized[part]=normalize(part);
+                        const bool row_valid=!TailRows || t<tokens;
+                        token_amax=max(token_amax,store_norm<H,StoreBF16,true,SFBlockM,2,PerTokenFP8,!LocalCompletion,false>(
+                            output_args,normalized,0,h_lane,y_row+h,row_valid));
+                        if constexpr(StoreFP4) {
+                            #pragma unroll
+                            for(int part=0;part<2;++part)
+                                store_mxfp4_vec<H>(a, normalized[part], t, h + part * 128, row_valid, bf16x8_amax_u16(normalized[part]));
+                        }
+                        if constexpr(PerTokenFP8) {
+                            #pragma unroll
+                            for(int part=0;part<2;++part) {
+                                const int idx=iter*2+part;
+                                if(idx<TokenRegisterVectors) token_values[idx]=normalized[part];
+                                else if constexpr(ExtraTokenSlots>0) {
+                                    if(idx<TokenRegisterVectors+ExtraTokenSlots)
+                                        storage.extra[idx-TokenRegisterVectors][tid]=normalized[part];
+                                    else
+                                        storage.input[iter&3][part][tid]=normalized[part];
+                                } else {
+                                    // Reuse drained input slots after their final reads.
+                                    storage.input[iter&3][part][tid]=normalized[part];
+                                }
+                            }
+                        }
+                        if constexpr(!PerTokenFP8) {
+                            output_args.y_fp8+=256;
+                            output_args.primary_sf+=2*a.sf_stride_word;
+                            if constexpr(SFBlockM>0) output_args.shared_sf+=2*a.shared_sf_stride_word;
+                        }
+                        sum=c+__shfl_xor_sync(0xffffffff,c,4);
+                        sum+=__shfl_xor_sync(0xffffffff,sum,8);
+                        c=c*__ppu_rcpf(sum+a.sink_eps);
+                    } else {
                         #pragma unroll
                         for(int part=0;part<2;++part) {
-                            const int idx=iter*2+part;
-                            if(idx<TokenRegisterVectors) token_values[idx]=normalized[part];
-                            else if constexpr(ExtraTokenSlots>0) {
-                                if(idx<TokenRegisterVectors+ExtraTokenSlots)
-                                    storage.extra[idx-TokenRegisterVectors][tid]=normalized[part];
-                                else
-                                    storage.input[iter&3][part][tid]=normalized[part];
-                            } else {
-                                // Reuse drained input slots after their final reads.
-                                storage.input[iter&3][part][tid]=normalized[part];
+                            const uint4 output=normalize(part);
+                            store_norm<H,StoreBF16,false,SFBlockM,1,false,!LocalCompletion,false>(a,&output,t,h+part*128,
+                                y_row+h+part*128,true);
+                            if constexpr(StoreFP4) {
+                                const bool row_valid=!TailRows || t<tokens;
+                                store_mxfp4_vec<H>(a, output, t, h + part * 128, row_valid, bf16x8_amax_u16(output));
+                            }
+                            if(part==0) {
+                                sum=c+__shfl_xor_sync(0xffffffff,c,4);
+                                sum+=__shfl_xor_sync(0xffffffff,sum,8);
+                                c=c*__ppu_rcpf(sum+a.sink_eps);
                             }
                         }
                     }
-                    if constexpr(!PerTokenFP8) {
-                        output_args.y_fp8+=256;
-                        output_args.primary_sf+=2*a.sf_stride_word;
-                        if constexpr(SFBlockM>0) output_args.shared_sf+=2*a.shared_sf_stride_word;
+                };
+                if constexpr(StoreFP8) {
+                    #pragma unroll (PerTokenFP8 ? Iters : S>=80 ? 1 : 4)
+                    for(int iter=0;iter<Iters-4;++iter) {
+                        cute::cp_async_wait<3>();consume(iter);
+                        #pragma unroll
+                        for(int part=0;part<2;++part)
+                            primitives::cp_async_16(&storage.input[iter&3][part][tid],
+                                y_row+(iter+4)*256+h_lane+part*128,true);
+                        cute::cp_async_fence();
                     }
-                    sum=c+__shfl_xor_sync(0xffffffff,c,4);
-                    sum+=__shfl_xor_sync(0xffffffff,sum,8);
-                    c=c*__ppu_rcpf(sum+a.sink_eps);
                 } else {
-                    #pragma unroll
-                    for(int part=0;part<2;++part) {
-                        const uint4 output=normalize(part);
-                        store_norm<H,StoreBF16,false,SFBlockM,1,false,!LocalCompletion,false>(a,&output,t,h+part*128,
-                            y_row+h+part*128,true);
-                        if constexpr(StoreFP4) {
-                            const bool row_valid=!TailRows || t<tokens;
-                            store_mxfp4_vec<H>(a, output, t, h + part * 128, row_valid, bf16x8_amax_u16(output));
-                        }
-                        if(part==0) {
-                            sum=c+__shfl_xor_sync(0xffffffff,c,4);
-                            sum+=__shfl_xor_sync(0xffffffff,sum,8);
-                            c=c*__ppu_rcpf(sum+a.sink_eps);
-                        }
+                    for(int iter=0;iter<Iters-4;++iter) {
+                        cute::cp_async_wait<3>();consume(iter);
+                        #pragma unroll
+                        for(int part=0;part<2;++part)
+                            primitives::cp_async_16(&storage.input[iter&3][part][tid],
+                                y_row+(iter+4)*256+h_lane+part*128,true);
+                        cute::cp_async_fence();
                     }
                 }
+                cute::cp_async_wait<3>();consume(Iters-4);
+                cute::cp_async_wait<2>();consume(Iters-3);
+                cute::cp_async_wait<1>();consume(Iters-2);
+                cute::cp_async_wait<0>();consume(Iters-1);
             };
-            if constexpr(StoreFP8) {
-                #pragma unroll (PerTokenFP8 ? Iters : S>=80 ? 1 : 4)
-                for(int iter=0;iter<Iters-4;++iter) {
-                    cute::cp_async_wait<3>();consume(iter);
-                    #pragma unroll
-                    for(int part=0;part<2;++part)
-                        primitives::cp_async_16(&storage.input[iter&3][part][tid],
-                            y_row+(iter+4)*256+h_lane+part*128,true);
-                    cute::cp_async_fence();
-                }
+            // Avoid duplicating the fully unrolled 20-iter body when both per-token FP8 and MXFP4 are emitted.
+            if constexpr(AsyncBf16Weight && !(StoreFP4 && PerTokenFP8)) {
+                if(a.norm_scale==1.f) run_half(std::true_type{});
+                else run_half(std::false_type{});
             } else {
-                for(int iter=0;iter<Iters-4;++iter) {
-                    cute::cp_async_wait<3>();consume(iter);
-                    #pragma unroll
-                    for(int part=0;part<2;++part)
-                        primitives::cp_async_16(&storage.input[iter&3][part][tid],
-                            y_row+(iter+4)*256+h_lane+part*128,true);
-                    cute::cp_async_fence();
-                }
+                run_half(std::false_type{});
             }
-            cute::cp_async_wait<3>();consume(Iters-4);
-            cute::cp_async_wait<2>();consume(Iters-3);
-            cute::cp_async_wait<1>();consume(Iters-2);
-            cute::cp_async_wait<0>();consume(Iters-1);
             if constexpr(PerTokenFP8)
                 store_token_fp8<H,16,!LocalCompletion>(a,[&](int index) {
                     if(index<TokenRegisterVectors) return token_values[index];
@@ -1960,6 +2052,7 @@ __device__ __forceinline__ void single_ring_finish(Args a, void* scratch, uint32
                     return storage.input[(index/2)&3][index&1][tid];
                 },token_amax,t,!TailRows || t<tokens);
             if(!TailTokens || t<tokens) a.new_comb[t*16+lane%16]=c;
+            if constexpr(LocalCompletion && S/TaskSplits>=TileM/Rows) break;
             __syncthreads();
         }
         if constexpr(LocalCompletion && !TailRows && S/TaskSplits>=TileM/Rows) break;
@@ -2471,8 +2564,8 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
             const float2 f2 = __bfloat1622float2(pairs[2]);
             const float2 f3 = __bfloat1622float2(pairs[3]);
             uint2 packed;
-            packed.x = __hg_fp8x4_e4m3(make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv)).__x;
-            packed.y = __hg_fp8x4_e4m3(make_float4(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv)).__x;
+            packed.x = cvt_fp8x4_e4m3(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
+            packed.y = cvt_fp8x4_e4m3(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv);
             tix::st_global_wt_v2(fp8_dst, packed);
             const float scale_f32 = __uint_as_float((254u - biased_exp) << 23);
             const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y * scale_f32, f0.x * scale_f32);
@@ -2685,8 +2778,8 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
             for (int i = 0; i < 2; ++i) {
                 const float2 lo = __bfloat1622float2(pairs[i * 2]);
                 const float2 hi = __bfloat1622float2(pairs[i * 2 + 1]);
-                reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
-                    make_float4(lo.x * inv, lo.y * inv, hi.x * inv, hi.y * inv)).__x;
+                reinterpret_cast<uint32_t*>(&packed)[i] = cvt_fp8x4_e4m3(
+                    lo.x * inv, lo.y * inv, hi.x * inv, hi.y * inv);
             }
             tix::st_global_wt_v2(dst, packed);
         };
@@ -3667,8 +3760,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                     for (int i = 0; i < 2; ++i) {
                         const float2 lo = __bfloat1622float2(pairs[i * 2]);
                         const float2 hi = __bfloat1622float2(pairs[i * 2 + 1]);
-                        reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
-                            make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
+                        reinterpret_cast<uint32_t*>(&packed)[i] = cvt_fp8x4_e4m3(
+                            lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv);
                     }
                     tix::st_global_wt_v2(dst + pack * PackStride, packed);
                 }
@@ -4195,8 +4288,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     for (int i = 0; i < 2; ++i) {
                         const float2 lo = __bfloat1622float2(pairs[i * 2]);
                         const float2 hi = __bfloat1622float2(pairs[i * 2 + 1]);
-                        reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
-                            make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
+                        reinterpret_cast<uint32_t*>(&packed)[i] = cvt_fp8x4_e4m3(
+                            lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv);
                     }
                     tix::st_global_wt_v2(dst + pack * (Threads * 8), packed);
                 }
@@ -4399,8 +4492,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     const float2 f2 = __bfloat1622float2(pairs[2]);
                     const float2 f3 = __bfloat1622float2(pairs[3]);
                     uint2 packed;
-                    packed.x = __hg_fp8x4_e4m3(make_float4(f0.x * fp8_inv, f0.y * fp8_inv, f1.x * fp8_inv, f1.y * fp8_inv)).__x;
-                    packed.y = __hg_fp8x4_e4m3(make_float4(f2.x * fp8_inv, f2.y * fp8_inv, f3.x * fp8_inv, f3.y * fp8_inv)).__x;
+                    packed.x = cvt_fp8x4_e4m3(f0.x * fp8_inv, f0.y * fp8_inv, f1.x * fp8_inv, f1.y * fp8_inv);
+                    packed.y = cvt_fp8x4_e4m3(f2.x * fp8_inv, f2.y * fp8_inv, f3.x * fp8_inv, f3.y * fp8_inv);
                     tix::st_global_wt_v2(dst + pack * (SlotThreads * 8), packed);
                     if constexpr (StoreFP4) {
                         const float scale_f32 = __uint_as_float((254u - biased_exp) << 23);
@@ -5520,7 +5613,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
     }
     // Schedule all producers before waiting; arrive_inc releases their stores.
     constexpr bool UsePhaseBarrier = SingleKernel && Shifted && LocalCompletion && !StreamChunk &&
-                                     SingleTileM == 32 && TaskSplits == 1 && S >= 24 && !FnBf16;
+                                     SingleTileM == 32 && TaskSplits == 1 && !FnBf16;
     if constexpr(StreamChunk) {
         constexpr int rows_per_round=2*(S-1);
         constexpr int main_rows=M-2;
